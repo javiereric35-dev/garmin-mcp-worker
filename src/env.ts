@@ -10,4 +10,6 @@ export interface Env {
   PUBLIC_URL?: string;
   /** IANA time zone used for "today" and default date ranges. Defaults to UTC. */
   TIMEZONE?: string;
+  /** "imperial" for miles, min/mi, feet and pounds in the compact tools; anything else is metric. */
+  UNITS?: string;
 }

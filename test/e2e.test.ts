@@ -5,6 +5,8 @@
  */
 import { beforeAll, describe, expect, mock, test } from 'bun:test';
 
+import { fourByFour, strength, zip } from './fixture';
+
 mock.module('cloudflare:workers', () => ({ WorkerEntrypoint: class {} }));
 
 const ORIGIN = 'https://garmin-mcp.example.workers.dev';
@@ -86,11 +88,32 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === '/wellness-service/wellness/dailyHeartRate') {
     return body({ restingHeartRate: 50, heartRateValues: Array.from({ length: 720 }, (_, i) => [i, 60]) });
   }
+  if (url.pathname === '/activity-service/activity/44') {
+    return body({ activityName: '4x4', activityTypeDTO: { typeKey: 'running' }, summaryDTO: { startTimeLocal: '2026-12-22T09:00:00.0' } });
+  }
+  if (url.pathname === '/activity-service/activity/55') return body({ activityName: 'Legs', activityTypeDTO: { typeKey: 'strength_training' } });
+  if (url.pathname === '/activity-service/activity/66') return body({ activityName: 'Broken', activityTypeDTO: { typeKey: 'running' } });
+  if (url.pathname === '/download-service/files/activity/44') return new Response(zip('44_ACTIVITY.fit', fourByFour()));
+  if (url.pathname === '/download-service/files/activity/55') return new Response(zip('55_ACTIVITY.fit', strength()));
+  if (url.pathname === '/download-service/files/activity/66') return new Response(zip('66_ACTIVITY.fit', fourByFour().slice(0, 900)));
+  if (url.pathname === '/biometric-service/heartRateZones/v2') {
+    return body([{ sport: 'DEFAULT', zone1Floor: 96, zone2Floor: 115, zone3Floor: 134, zone4Floor: 153, zone5Floor: 172 }]);
+  }
+  if (url.pathname.startsWith('/metrics-service/metrics/maxmet/daily/')) {
+    return body([{ generic: { calendarDate: '2026-12-22', vo2MaxPreciseValue: 53.8, vo2MaxValue: 54, sport: 'RUNNING' } }]);
+  }
+  if (url.pathname.startsWith('/weight-service/weight/range/')) {
+    return body({ dailyWeightSummaries: [{ summaryDate: '2026-12-20', latestWeight: { calendarDate: '2026-12-20', weight: 80000, bodyFat: null } }], previousDateWeight: { calendarDate: '2026-09-19', weight: 84639 } });
+  }
+  if (url.pathname.startsWith('/usersummary-service/stats/steps/daily/')) {
+    return body([{ calendarDate: '2026-12-24', totalSteps: 15097, totalDistance: 16363, stepGoal: 11090 }]);
+  }
+  if (url.pathname.startsWith('/fitnessage-service/')) return body({ fitnessAge: 25.7, chronologicalAge: 34 });
   return new Response('not found', { status: 404 });
 }) as typeof fetch;
 
 // ---------------------------------------------------------------- harness
-const env = {
+const env: Record<string, any> = {
   OAUTH_KV: new MemoryKV() as unknown as KVNamespace,
   GARMIN_API_KEY: 'test-key',
   LOGIN_PASSWORD: PASSWORD,
@@ -98,7 +121,7 @@ const env = {
   TIMEZONE: 'Africa/Johannesburg',
 };
 const ctx = { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
-let worker: { fetch: (r: Request, e: typeof env, c: ExecutionContext) => Promise<Response> };
+let worker: { fetch: (r: Request, e: any, c: ExecutionContext) => Promise<Response> };
 const call = (path: string, init?: RequestInit) => worker.fetch(new Request(ORIGIN + path, init), env, ctx);
 
 const b64url = (bytes: ArrayBuffer | Uint8Array) =>
@@ -277,6 +300,73 @@ describe('MCP', () => {
     const { body } = await rpc('tools/call', { name: 'garmin_api_get', arguments: { path: '/personalapitoken-service/x' } });
     expect(body.result.isError).toBe(true);
   });
+
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    const { body } = await rpc('tools/call', { name, arguments: args });
+    return { error: body.result.isError as boolean | undefined, text: body.result.content[0].text as string };
+  };
+  const inMiles = async (run: () => Promise<void>) => {
+    env.UNITS = 'imperial';
+    try {
+      await run();
+    } finally {
+      delete env.UNITS;
+    }
+  };
+
+  test('a 4x4 comes back as warm-up, numbered intervals, recoveries and one joined cool-down', () =>
+    inMiles(async () => {
+      const { text } = await tool('garmin_get_laps', { activity_id: 44 });
+      const { workout, laps, total } = JSON.parse(text);
+      expect(laps.length).toBe(10);
+      expect(workout.steps.map((s: any) => s.step)).toEqual([
+        'warmup', 'interval 1', 'recovery 1', 'interval 2', 'recovery 2', 'interval 3', 'recovery 3', 'interval 4', 'cooldown',
+      ]);
+      expect(workout.steps[0]).toMatchObject({ time: '12:00', pace: '9:00/mi', avg_hr: 140 });
+      expect(workout.steps[1]).toMatchObject({ time: '4:00', pace: '6:10/mi', avg_hr: 170, max_hr: 173, avg_cadence: 160 });
+      expect(workout.steps[7].time_in_hr_zones.z5).toBe('4:00');
+      expect(workout.steps[8]).toMatchObject({ time: '10:00', pace: '11:00/mi', avg_hr: 145, max_hr: 153 });
+      expect(workout.intervals).toMatchObject({ count: 4, total_time: '16:00', fastest: '6:10/mi', slowest: '6:30/mi', fade_first_to_last_s_per_mi: 20, max_hr: 181 });
+      expect(total.time).toBe('47:00');
+    }));
+
+  test('activity series is sliced evenly and never exposes positions', () =>
+    inMiles(async () => {
+      const { text } = await tool('garmin_get_activity_series', { activity_id: 44, interval_seconds: 60 });
+      const { series } = JSON.parse(text);
+      expect(series.length).toBe(47);
+      expect(series[0]).toMatchObject({ at: '0:00', hr: 140, pace: '9:00/mi', elevation_ft: 66 });
+      expect(series[12]).toMatchObject({ at: '12:00', hr: 170, pace: '6:10/mi' });
+      expect(text).not.toMatch(/lat|lon|position/i);
+      const fine = JSON.parse((await tool('garmin_get_activity_series', { activity_id: 44, interval_seconds: 5 })).text);
+      expect(fine.series.length).toBeLessThanOrEqual(300);
+    }));
+
+  test('strength sets, and a damaged or missing file', async () => {
+    const sets = JSON.parse((await tool('garmin_get_laps', { activity_id: 55 })).text).strength_sets;
+    expect(sets).toEqual([
+      { set: 1, exercise: 'squat', reps: 10, weight_kg: 20, time: '0:45' },
+      { set: 2, exercise: 'deadlift', reps: 8, weight_kg: 22, time: '0:40' },
+    ]);
+    const broken = await tool('garmin_get_laps', { activity_id: 66 });
+    expect(broken.error).toBe(true);
+    expect(broken.text).toContain('cut short');
+    expect((await tool('garmin_get_laps', { activity_id: 77 })).text).toContain('no original file');
+  });
+
+  test('VO2max, weight, steps and extras', () =>
+    inMiles(async () => {
+      expect(JSON.parse((await tool('garmin_get_vo2max', { days: 30 })).text).estimates).toEqual([{ date: '2026-12-22', sport: 'RUNNING', vo2max: 53.8 }]);
+      const weight = JSON.parse((await tool('garmin_get_weight', { days: 30 })).text);
+      expect(weight.weigh_ins).toEqual([{ date: '2026-12-20', weight_lb: 176.4 }]);
+      expect(weight.last_before_range).toEqual({ date: '2026-09-19', weight_lb: 186.6 });
+      expect(JSON.parse((await tool('garmin_get_steps', { days: 7 })).text).days[0]).toEqual({ date: '2026-12-24', steps: 15097, goal: 11090, distance_mi: 10.17 });
+      const extras = JSON.parse((await tool('garmin_get_health_extras', { date: '2026-12-24' })).text);
+      expect(extras.fitness_age.fitnessAge).toBe(25.7);
+      expect(extras.food.no_data).toBeTruthy();
+      const list = JSON.parse((await tool('garmin_search_activities', { limit: 5 })).text);
+      expect(list.activities[0]).toMatchObject({ distance_mi: 6.21, avg_pace: '7:15/mi' });
+    }));
 
   test('Garmin token is exchanged once and reused', () => {
     expect(garminCalls.filter((c) => c.includes('/personal-api-key/token')).length).toBe(1);

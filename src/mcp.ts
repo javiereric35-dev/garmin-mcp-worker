@@ -13,7 +13,7 @@ import { TOOLS, type ToolContext } from './tools';
 const MODERN = '2026-07-28';
 const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const SUPPORTED = [MODERN, ...LEGACY];
-const SERVER_INFO = { name: 'garmin-personal-mcp-worker', version: '1.1.0' };
+const SERVER_INFO = { name: 'garmin-personal-mcp-worker', version: '1.2.0' };
 const META = {
   version: 'io.modelcontextprotocol/protocolVersion',
   serverInfo: 'io.modelcontextprotocol/serverInfo',
@@ -21,8 +21,9 @@ const META = {
 const INSTRUCTIONS =
   'Read-only access to the user\'s own Garmin Connect data through Garmin\'s official Personal API. ' +
   'For recovery or "should I train hard today" questions, start with garmin_get_recovery_trend. ' +
-  'Sleep and HRV are filed under the morning the user woke up. Garmin\'s Training Readiness, Training Status and daily VO2max are not in this API; ' +
-  'Garmin currently strips VO2max from API data, so ask the user for the value shown on their watch if needed. Units: distances in km in compact rows, raw endpoints use meters/seconds as Garmin sends them.';
+  'For interval workouts or per-lap pace and heart rate, find the activity with garmin_search_activities, then call garmin_get_laps. ' +
+  'Sleep and HRV are filed under the morning the user woke up. Garmin\'s Training Readiness and Training Status are not in this API. ' +
+  'Units are in the field names of compact tools (e.g. distance_mi or distance_km). Raw tools (garmin_get_activity, garmin_get_daily_summaries, garmin_api_get) return meters, meters/second, seconds and grams as Garmin sends them.';
 const LIST_TTL_MS = 60 * 60 * 1000;
 
 const ERR = {
@@ -75,7 +76,7 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
 
   // JSON-RPC batches were allowed in 2025-03-26 only; answering them costs nothing.
   const messages = Array.isArray(body) ? (body as RpcMessage[]) : [body as RpcMessage];
-  const ctx: ToolContext = { garmin: new GarminClient(env), timeZone: env.TIMEZONE };
+  const ctx: ToolContext = { garmin: new GarminClient(env), timeZone: env.TIMEZONE, imperial: env.UNITS?.toLowerCase() === 'imperial' };
   const responses: RpcResponse[] = [];
   let status = 200;
   for (const message of messages) {

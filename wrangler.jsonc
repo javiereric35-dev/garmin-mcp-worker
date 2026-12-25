@@ -10,7 +10,9 @@
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
   "vars": {
     // IANA time zone used for "today" and default date ranges, e.g. "Europe/London".
-    "TIMEZONE": "America/New_York"
+    "TIMEZONE": "America/New_York",
+    // "imperial" (miles, min/mi, feet, pounds) or "metric".
+    "UNITS": "imperial"
   },
   "observability": { "enabled": true }
   // Secrets (never put them here): GARMIN_API_KEY, LOGIN_PASSWORD. See README.

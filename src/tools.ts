@@ -9,7 +9,8 @@
  * Field names come from Garmin's Swagger and real responses recorded by those projects.
  */
 import { InputError, parseDate, resolveRange, today } from './dates';
-import type { GarminClient } from './garmin';
+import { FitError, readActivity, unzipFit, type Activity, type Lap, type Sample } from './fit';
+import { GarminError, type GarminClient } from './garmin';
 
 type Args = Record<string, unknown>;
 type Json = Record<string, unknown>;
@@ -17,6 +18,8 @@ type Json = Record<string, unknown>;
 export interface ToolContext {
   garmin: GarminClient;
   timeZone?: string;
+  /** Miles, min/mi, feet and pounds instead of metric. */
+  imperial?: boolean;
 }
 
 export interface ToolDefinition {
@@ -28,7 +31,7 @@ export interface ToolDefinition {
 }
 
 // Range limits per endpoint, as enforced by Garmin.
-const MAX_DAYS = { dailySummaries: 31, sleep: 31, bodyBattery: 31, stress: 28, hrv: 365 } as const;
+const MAX_DAYS = { dailySummaries: 31, sleep: 31, bodyBattery: 31, stress: 28, hrv: 365, vo2max: 365, weight: 365 } as const;
 const ACTIVITY_PAGE_MAX = 45;
 const SAMPLE_ARRAY_LIMIT = 48;
 
@@ -92,36 +95,264 @@ const unwrap = (page: unknown, key: string): unknown[] => {
   return Array.isArray(list) ? list : Array.isArray(page) ? page : [];
 };
 
-function paceFromSpeed(metersPerSecond: number | undefined): string | undefined {
-  if (!metersPerSecond || metersPerSecond <= 0) return undefined;
-  const secondsPerKm = Math.round(1000 / metersPerSecond);
-  return `${Math.floor(secondsPerKm / 60)}:${String(secondsPerKm % 60).padStart(2, '0')}/km`;
+const METERS_PER_MILE = 1609.344;
+
+function clock(seconds: number): string {
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
 
-function activityRow(activity: unknown): Json {
+const paceSeconds = (metersPerSecond: number | undefined, imperial = false): number | undefined =>
+  metersPerSecond && metersPerSecond > 0 ? (imperial ? METERS_PER_MILE : 1000) / metersPerSecond : undefined;
+
+function paceFromSpeed(metersPerSecond: number | undefined, imperial = false): string | undefined {
+  const seconds = paceSeconds(metersPerSecond, imperial);
+  return seconds === undefined ? undefined : `${clock(seconds)}/${imperial ? 'mi' : 'km'}`;
+}
+
+const distanceFields = (meters: number | undefined, imperial = false): Json =>
+  imperial
+    ? { distance_mi: round(meters === undefined ? undefined : meters / METERS_PER_MILE, 2) }
+    : { distance_km: round(meters === undefined ? undefined : meters / 1000, 2) };
+
+const elevationFields = (meters: number | undefined, imperial = false): Json =>
+  imperial
+    ? { elevation_gain_ft: round(meters === undefined ? undefined : meters * 3.28084, 0) }
+    : { elevation_gain_m: round(meters, 0) };
+
+const speedFields = (metersPerSecond: number | undefined, imperial = false): Json =>
+  imperial
+    ? { avg_speed_mph: round(metersPerSecond === undefined ? undefined : metersPerSecond * 2.236936, 1) }
+    : { avg_speed_kmh: round(metersPerSecond === undefined ? undefined : metersPerSecond * 3.6, 1) };
+
+const isFoot = (type: unknown) => typeof type === 'string' && /run|walk|hik|trail|treadmill/i.test(type);
+
+function activityRow(activity: unknown, imperial = false): Json {
   const a = (activity ?? {}) as Json;
   const type = get(a, 'activityType', 'typeKey') as string | undefined;
-  const isFootActivity = !!type && /run|walk|hik|trail|treadmill/i.test(type);
+  const speed = num(a.averageSpeed);
   return compact({
     id: a.activityId,
     name: a.activityName,
     type,
     start_local: a.startTimeLocal,
-    distance_km: round(num(a.distance) === undefined ? undefined : (a.distance as number) / 1000, 2),
+    ...distanceFields(num(a.distance), imperial),
     duration_min: round(num(a.duration) === undefined ? undefined : (a.duration as number) / 60, 1),
-    avg_pace: isFootActivity ? paceFromSpeed(num(a.averageSpeed)) : undefined,
-    avg_speed_kmh: !isFootActivity ? round(num(a.averageSpeed) === undefined ? undefined : (a.averageSpeed as number) * 3.6, 1) : undefined,
+    ...(isFoot(type) ? { avg_pace: paceFromSpeed(speed, imperial) } : speedFields(speed, imperial)),
     avg_hr: a.averageHR,
     max_hr: a.maxHR,
     avg_cadence_spm: round(num(a.averageRunningCadenceInStepsPerMinute), 0),
     avg_power_w: a.avgPower,
-    elevation_gain_m: round(num(a.elevationGain), 0),
+    ...elevationFields(num(a.elevationGain), imperial),
     aerobic_te: round(num(a.aerobicTrainingEffect), 1),
     anaerobic_te: round(num(a.anaerobicTrainingEffect), 1),
     training_load: round(num(a.activityTrainingLoad), 0),
     vo2max: a.vO2MaxValue,
     calories: a.calories,
   }) as Json;
+}
+
+// ---------------------------------------------------------------- laps
+
+/** Join consecutive laps of one workout step: auto-lap and the lap button can split a step. */
+export function joinSteps(laps: Lap[]): Lap[] {
+  const out: Lap[] = [];
+  const sum = (a?: number, b?: number) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
+  for (const lap of laps) {
+    const last = out[out.length - 1];
+    if (!last || lap.step === undefined || last.step !== lap.step || last.intensity !== lap.intensity) {
+      out.push({ ...lap });
+      continue;
+    }
+    const [t1, t2] = [last.seconds ?? 0, lap.seconds ?? 0];
+    const mean = (a?: number, b?: number) =>
+      a === undefined || b === undefined || t1 + t2 === 0 ? (a ?? b) : (a * t1 + b * t2) / (t1 + t2);
+    out[out.length - 1] = {
+      start: last.start,
+      end: lap.end,
+      seconds: sum(last.seconds, lap.seconds),
+      meters: sum(last.meters, lap.meters),
+      intensity: last.intensity,
+      step: last.step,
+      avgHr: mean(last.avgHr, lap.avgHr),
+      maxHr: last.maxHr === undefined || lap.maxHr === undefined ? (last.maxHr ?? lap.maxHr) : Math.max(last.maxHr, lap.maxHr),
+      avgPower: mean(last.avgPower, lap.avgPower),
+      avgCadence: mean(last.avgCadence, lap.avgCadence),
+      ascentMeters: sum(last.ascentMeters, lap.ascentMeters),
+      calories: sum(last.calories, lap.calories),
+      groundContactMs: mean(last.groundContactMs, lap.groundContactMs),
+      verticalOscillationCm: mean(last.verticalOscillationCm, lap.verticalOscillationCm),
+      strideMeters: mean(last.strideMeters, lap.strideMeters),
+    };
+  }
+  return out;
+}
+
+const lapSpeed = (lap: Lap) => (lap.meters && lap.seconds ? lap.meters / lap.seconds : undefined);
+
+function lapRow(lap: Lap, foot: boolean, imperial = false): Json {
+  return {
+    time: lap.seconds === undefined ? undefined : clock(lap.seconds),
+    ...distanceFields(lap.meters, imperial),
+    ...(foot ? { pace: paceFromSpeed(lapSpeed(lap), imperial) } : speedFields(lapSpeed(lap), imperial)),
+    avg_hr: round(lap.avgHr, 0),
+    max_hr: lap.maxHr,
+    avg_power_w: round(lap.avgPower, 0),
+    avg_cadence: round(lap.avgCadence === undefined ? undefined : lap.avgCadence * (foot ? 2 : 1), 0),
+    ...elevationFields(lap.ascentMeters, imperial),
+    ground_contact_ms: foot ? round(lap.groundContactMs || undefined, 0) : undefined,
+    vertical_oscillation_cm: foot ? round(lap.verticalOscillationCm || undefined, 1) : undefined,
+    stride_m: foot ? round(lap.strideMeters || undefined, 2) : undefined,
+    calories: lap.calories,
+  };
+}
+
+/** Samples more than this far apart mean the timer was paused; the gap is not counted. */
+const MAX_SAMPLE_GAP_S = 10;
+
+const within = (samples: Sample[], lap: Lap) =>
+  lap.start === undefined || lap.end === undefined ? [] : samples.filter((s) => s.time >= lap.start! && s.time < lap.end!);
+
+/** Time in each heart rate zone, given the five zone floors. Each sample counts until the next one, or `end`. */
+export function timeInZones(samples: Sample[], floors: number[] | undefined, end?: number): Json | undefined {
+  if (!floors) return undefined;
+  const seconds = [0, 0, 0, 0, 0, 0];
+  samples.forEach(({ hr, time }, i) => {
+    const gap = (samples[i + 1]?.time ?? end ?? time) - time;
+    if (hr === undefined || gap <= 0 || gap > MAX_SAMPLE_GAP_S) return;
+    seconds[floors.filter((floor) => hr >= floor).length] += gap;
+  });
+  if (!seconds.some(Boolean)) return undefined;
+  return Object.fromEntries(seconds.flatMap((s, zone) => (s ? [[zone ? `z${zone}` : 'below_z1', clock(s)]] : [])));
+}
+
+function heartRateFields(samples: Sample[], lap: Lap, floors: number[] | undefined): Json {
+  const inside = within(samples, lap);
+  const hrs = inside.map((s) => s.hr).filter((hr): hr is number => hr !== undefined);
+  return { hr_start: hrs[0], hr_end: hrs[hrs.length - 1], time_in_hr_zones: timeInZones(inside, floors, lap.end) };
+}
+
+const MAX_SLICES = 300;
+
+export function resample(samples: Sample[], asked: number, foot: boolean, imperial = false): { step: number; rows: Json[] } {
+  const first = samples[0].time;
+  const span = samples[samples.length - 1].time - first + 1;
+  const step = Math.max(asked, Math.ceil(span / MAX_SLICES));
+  const slices = new Map<number, Sample[]>();
+  for (const sample of samples) {
+    const index = Math.floor((sample.time - first) / step);
+    if (index < 0) continue; // the device clock was corrected mid-activity
+    const slice = slices.get(index);
+    if (slice) slice.push(sample);
+    else slices.set(index, [sample]);
+  }
+  const mean = (slice: Sample[], key: keyof Sample) => {
+    let total = 0;
+    let count = 0;
+    for (const sample of slice) {
+      const value = sample[key];
+      if (value === undefined) continue;
+      total += value;
+      count++;
+    }
+    return count ? total / count : undefined;
+  };
+  const rows = [...slices].map(([index, slice]) => {
+    const speed = mean(slice, 'speed');
+    const altitude = mean(slice, 'altitude');
+    const cadence = mean(slice, 'cadence');
+    return {
+      at: clock(index * step),
+      hr: round(mean(slice, 'hr'), 0),
+      // Slower than about 1 km/h is standing still, where a pace means nothing.
+      ...(foot ? { pace: speed && speed > 0.3 ? paceFromSpeed(speed, imperial) : undefined } : speedFields(speed, imperial)),
+      power_w: round(mean(slice, 'power'), 0),
+      cadence: round(cadence === undefined ? undefined : cadence * (foot ? 2 : 1), 0),
+      ...(imperial
+        ? { elevation_ft: round(altitude === undefined ? undefined : altitude * 3.28084, 0) }
+        : { elevation_m: round(altitude, 0) }),
+      breaths_per_min: round(mean(slice, 'respiration'), 0),
+      ground_contact_ms: foot ? round(mean(slice, 'groundContactMs'), 0) : undefined,
+      vertical_oscillation_cm: foot ? round(mean(slice, 'verticalOscillationCm'), 1) : undefined,
+    };
+  });
+  return { step, rows };
+}
+
+const isWork = (lap: Lap) => lap.intensity === 'active' || lap.intensity === 'interval';
+
+/** Warm-up, numbered intervals, recoveries and cool-down of a structured workout, or undefined for a plain activity. */
+export function describeWorkout(
+  { laps, samples }: Pick<Activity, 'laps' | 'samples'>,
+  foot: boolean,
+  imperial = false,
+  floors?: number[]
+): Json | undefined {
+  const steps = joinSteps(laps);
+  const work = steps.filter(isWork);
+  if (work.length < 2 || !steps.some((s) => s.intensity === 'rest' || s.intensity === 'recovery')) return undefined;
+  let interval = 0;
+  let recovery = 0;
+  const rows = steps.map((step) => ({
+    step: isWork(step)
+      ? `interval ${++interval}`
+      : step.intensity === 'rest' || step.intensity === 'recovery'
+        ? `recovery ${++recovery}`
+        : (step.intensity ?? 'other'),
+    ...lapRow(step, foot, imperial),
+    ...heartRateFields(samples, step, floors),
+  }));
+  const seconds = work.reduce((total, s) => total + (s.seconds ?? 0), 0);
+  const meters = work.reduce((total, s) => total + (s.meters ?? 0), 0);
+  const paces = work.map((s) => paceSeconds(lapSpeed(s), imperial));
+  const known = paces.filter((p): p is number => p !== undefined);
+  const unit = imperial ? 'mi' : 'km';
+  const complete = foot && known.length === work.length;
+  return {
+    steps: rows,
+    intervals: {
+      count: work.length,
+      total_time: clock(seconds),
+      ...(foot ? { avg_pace: paceFromSpeed(seconds ? meters / seconds : undefined, imperial) } : {}),
+      ...(complete
+        ? {
+            fastest: `${clock(Math.min(...known))}/${unit}`,
+            slowest: `${clock(Math.max(...known))}/${unit}`,
+            // Positive: the last interval was slower than the first.
+            [`fade_first_to_last_s_per_${unit}`]: Math.round(known[known.length - 1]) - Math.round(known[0]),
+          }
+        : {}),
+      max_hr: Math.max(...work.map((s) => s.maxHr ?? 0)) || undefined,
+    },
+  };
+}
+
+async function loadActivity(ctx: ToolContext, args: Args): Promise<{ id: number; info: unknown; file?: Activity }> {
+  const id = Number(args.activity_id);
+  if (!Number.isSafeInteger(id) || id < 1) throw new InputError('activity_id must be a positive integer');
+  const [info, bytes] = await Promise.all([
+    ctx.garmin.get(`/activity-service/activity/${id}`),
+    ctx.garmin.getBytes(`/download-service/files/activity/${id}`),
+  ]);
+  if (!bytes?.length) return { id, info };
+  try {
+    return { id, info, file: readActivity(await unzipFit(bytes)) };
+  } catch (error) {
+    throw new GarminError(`Could not read the activity file: ${error instanceof FitError ? error.message : 'it is damaged'}`);
+  }
+}
+
+/** Heart rate zone floors for a sport, or undefined when Garmin has none (never worth failing a call over). */
+async function zoneFloors(ctx: ToolContext, type: unknown): Promise<number[] | undefined> {
+  const rows = await ctx.garmin.get('/biometric-service/heartRateZones/v2').catch(() => null);
+  if (!Array.isArray(rows)) return undefined;
+  const sport = /run|treadmill/i.test(String(type)) ? 'RUNNING' : /cycl|bik|ride/i.test(String(type)) ? 'CYCLING' : 'DEFAULT';
+  const row = rows.find((r) => get(r, 'sport') === sport) ?? rows.find((r) => get(r, 'sport') === 'DEFAULT');
+  const floors = [1, 2, 3, 4, 5].map((zone) => num(get(row, `zone${zone}Floor`)));
+  return floors.every((f): f is number => f !== undefined) ? floors : undefined;
 }
 
 async function searchActivities(
@@ -289,7 +520,7 @@ export const TOOLS: ToolDefinition[] = [
         sleep: async () => (await fetchSleepSummaries(ctx, date, date))[0] ?? null,
         hrv: async () => (await fetchHrvSummaries(ctx, date, date))[0] ?? null,
         body_battery: async () => (await fetchBodyBattery(ctx, date, date))[0] ?? null,
-        activities: async () => (await searchActivities(ctx, { startDate: date, endDate: date }, 20)).map(activityRow),
+        activities: async () => (await searchActivities(ctx, { startDate: date, endDate: date }, 20)).map((a) => activityRow(a, ctx.imperial)),
       });
       return compact({ date, ...result });
     },
@@ -425,13 +656,13 @@ export const TOOLS: ToolDefinition[] = [
       if (!Number.isInteger(offset) || offset < 0) throw new InputError('offset must be 0 or more');
       const activityType = typeof args.activity_type === 'string' && args.activity_type ? args.activity_type : undefined;
       const rows = await searchActivities(ctx, { startDate, endDate, activityType }, limit, offset);
-      return { count: rows.length, activities: rows.map(activityRow) };
+      return { count: rows.length, activities: rows.map((a) => activityRow(a, ctx.imperial)) };
     },
   },
   {
     name: 'garmin_get_activity',
     title: 'Activity detail',
-    description: 'Everything Garmin Connect stores for one activity (summary values and splits). Get the id from garmin_search_activities.',
+    description: 'Everything Garmin Connect stores for one activity: raw summary values and totals per split type. For individual laps or intervals use garmin_get_laps. Get the id from garmin_search_activities.',
     inputSchema: {
       type: 'object',
       properties: { activity_id: { type: 'integer', minimum: 1, description: 'Activity id.' } },
@@ -443,6 +674,168 @@ export const TOOLS: ToolDefinition[] = [
       if (!Number.isSafeInteger(id) || id < 1) throw new InputError('activity_id must be a positive integer');
       const data = await ctx.garmin.get(`/activity-service/activity/${id}`);
       return data === null ? { activity_id: id, no_data: 'Activity not found.' } : compact(data);
+    },
+  },
+  {
+    name: 'garmin_get_laps',
+    title: 'Laps and intervals',
+    description:
+      'Lap-by-lap time, distance, pace or speed, heart rate, power and cadence for one activity, read from the original device file. For structured interval workouts (e.g. 4x4) it also returns `workout`: warm-up, each numbered interval, each recovery and the cool-down, with heart rate at the start and end of each and time in heart rate zones, plus average, fastest and slowest interval pace and the fade from first to last. Strength activities return their sets, reps and weights if recorded. Use this for workout summaries. Get the id from garmin_search_activities.',
+    inputSchema: {
+      type: 'object',
+      properties: { activity_id: { type: 'integer', minimum: 1, description: 'Activity id.' } },
+      required: ['activity_id'],
+      additionalProperties: false,
+    },
+    async run(args, ctx) {
+      const { id, info, file } = await loadActivity(ctx, args);
+      if (!file) return { activity_id: id, no_data: 'Garmin has no original file for this activity.' };
+      const type = get(info, 'activityTypeDTO', 'typeKey');
+      const foot = isFoot(type);
+      const floors = await zoneFloors(ctx, type);
+      const { laps, samples, sets } = file;
+      return compact(
+        {
+          activity_id: id,
+          name: get(info, 'activityName'),
+          type,
+          start_local: get(info, 'summaryDTO', 'startTimeLocal'),
+          total: {
+            time: clock(laps.reduce((total, lap) => total + (lap.seconds ?? 0), 0)),
+            ...distanceFields(laps.reduce((total, lap) => total + (lap.meters ?? 0), 0), ctx.imperial),
+            time_in_hr_zones: timeInZones(samples, floors),
+          },
+          hr_zone_floors: floors,
+          workout: describeWorkout(file, foot, ctx.imperial, floors),
+          laps: laps.map((lap, i) => ({ lap: i + 1, intensity: lap.intensity, ...lapRow(lap, foot, ctx.imperial) })),
+          strength_sets: sets
+            .filter((set) => set.active)
+            .map((set, i) => ({
+              set: i + 1,
+              exercise: set.exercise,
+              reps: set.reps,
+              ...(ctx.imperial
+                ? { weight_lb: round(set.kilograms === undefined ? undefined : set.kilograms * 2.2046226, 0) }
+                : { weight_kg: round(set.kilograms, 1) }),
+              time: set.seconds === undefined ? undefined : clock(set.seconds),
+            })),
+        },
+        true
+      );
+    },
+  },
+  {
+    name: 'garmin_get_activity_series',
+    title: 'Heart rate, pace and power through an activity',
+    description:
+      'How an activity unfolded: heart rate, pace or speed, power, cadence, elevation, breathing rate and running form, averaged over equal slices of time. Use for pacing, heart rate drift and spotting where effort changed. No GPS positions are returned. Get the id from garmin_search_activities.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        activity_id: { type: 'integer', minimum: 1, description: 'Activity id.' },
+        interval_seconds: {
+          type: 'integer',
+          minimum: 5,
+          maximum: 600,
+          description: 'Length of each slice. Default 60; widened if needed to return at most 300 slices.',
+        },
+      },
+      required: ['activity_id'],
+      additionalProperties: false,
+    },
+    async run(args, ctx) {
+      const asked = args.interval_seconds === undefined ? 60 : Number(args.interval_seconds);
+      if (!Number.isInteger(asked) || asked < 5 || asked > 600) throw new InputError('interval_seconds must be 5 to 600');
+      const { id, info, file } = await loadActivity(ctx, args);
+      if (!file?.samples.length) return { activity_id: id, no_data: 'Garmin has no recorded samples for this activity.' };
+      const foot = isFoot(get(info, 'activityTypeDTO', 'typeKey'));
+      const { step, rows } = resample(file.samples, asked, foot, ctx.imperial);
+      return compact({ activity_id: id, name: get(info, 'activityName'), interval_seconds: step, series: rows }, true);
+    },
+  },
+  {
+    name: 'garmin_get_vo2max',
+    title: 'VO2max history',
+    description: 'VO2max estimates (one decimal) on the days Garmin updated them, per sport, across a range of up to a year.',
+    inputSchema: rangeSchema(90, 365),
+    async run(args, ctx) {
+      const { start, end } = resolveRange(args, ctx.timeZone, 90, 365);
+      const rows = await ctx.garmin.ranged(start, end, MAX_DAYS.vo2max, (a, b) =>
+        ctx.garmin.get(`/metrics-service/metrics/maxmet/daily/${a}/${b}`)
+      );
+      const estimates = rows.flatMap((row) =>
+        [get(row, 'generic'), get(row, 'cycling')]
+          .filter((v) => num(get(v, 'vo2MaxPreciseValue')) ?? num(get(v, 'vo2MaxValue')))
+          .map((v) => ({
+            date: get(v, 'calendarDate'),
+            sport: get(v, 'sport'),
+            vo2max: get(v, 'vo2MaxPreciseValue') ?? get(v, 'vo2MaxValue'),
+          }))
+      );
+      return compact({ range: { start, end }, estimates }, true);
+    },
+  },
+  {
+    name: 'garmin_get_weight',
+    title: 'Weight history',
+    description: 'Weigh-ins recorded in Garmin Connect across a range of up to a year, and the last one before it.',
+    inputSchema: rangeSchema(90, 365),
+    async run(args, ctx) {
+      const { start, end } = resolveRange(args, ctx.timeZone, 90, 365);
+      const page = await ctx.garmin.get(`/weight-service/weight/range/${start}/${end}`, { includeAll: true });
+      const row = (entry: unknown): Json | undefined => {
+        const grams = num(get(entry, 'weight'));
+        if (grams === undefined) return undefined;
+        return {
+          date: get(entry, 'calendarDate'),
+          ...(ctx.imperial ? { weight_lb: round(grams / 453.59237, 1) } : { weight_kg: round(grams / 1000, 1) }),
+          body_fat_pct: get(entry, 'bodyFat'),
+        };
+      };
+      const days = unwrap(page, 'dailyWeightSummaries').map((day) => row(get(day, 'latestWeight') ?? day));
+      return compact(
+        { range: { start, end }, weigh_ins: days.filter(Boolean), last_before_range: row(get(page, 'previousDateWeight')) },
+        true
+      );
+    },
+  },
+  {
+    name: 'garmin_get_steps',
+    title: 'Daily steps',
+    description: 'Steps, step goal and distance per day across a range.',
+    inputSchema: rangeSchema(14, 90),
+    async run(args, ctx) {
+      const { start, end } = resolveRange(args, ctx.timeZone, 14, 90);
+      const days = await ctx.garmin.ranged(start, end, MAX_DAYS.stress, (a, b) =>
+        ctx.garmin.get(`/usersummary-service/stats/steps/daily/${a}/${b}`)
+      );
+      const rows = days.map((day) => ({
+        date: get(day, 'calendarDate'),
+        steps: get(day, 'totalSteps'),
+        goal: get(day, 'stepGoal'),
+        ...distanceFields(num(get(day, 'totalDistance')), ctx.imperial),
+      }));
+      return compact({ range: { start, end }, days: rows }, true);
+    },
+  },
+  {
+    name: 'garmin_get_health_extras',
+    title: 'Fitness age, SpO2, hydration and food for one day',
+    description:
+      'Less common health data for one date: fitness age and what drives it, blood oxygen (only if Pulse Ox is on), logged hydration, logged food, and wellness sessions such as breathwork. Sections the user does not record come back empty.',
+    inputSchema: singleDay,
+    async run(args, ctx) {
+      const date = args.date === undefined ? today(ctx.timeZone) : parseDate(args.date, 'date');
+      return compact({
+        date,
+        ...(await sections({
+          fitness_age: () => ctx.garmin.get(`/fitnessage-service/fitnessage/v2/${date}`),
+          spo2: () => ctx.garmin.get(`/wellness-service/wellness/daily/spo2acclimation/${date}`),
+          hydration: () => ctx.garmin.get(`/usersummary-service/stats/hydration/daily/${date}/${date}`),
+          food: () => ctx.garmin.get(`/nutrition-service/food/logs/${date}`),
+          wellness_sessions: () => ctx.garmin.get(`/wellnessactivity-service/activity/summary/range/${date}/${date}`),
+        })),
+      });
     },
   },
   {

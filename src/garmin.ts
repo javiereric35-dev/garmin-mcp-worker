@@ -39,12 +39,30 @@ export class GarminClient {
 
   /** GET a JSON endpoint. Returns null when Garmin has no data (204, or 404 for a day not synced yet). */
   async get(path: string, params?: Params): Promise<unknown> {
+    const response = await this.request(path, params);
+    if (!response) return null;
+    const text = await response.text();
+    if (!text.trim()) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new GarminError('Garmin returned a response that is not JSON');
+    }
+  }
+
+  /** GET a file. Returns null when Garmin has none. */
+  async getBytes(path: string): Promise<Uint8Array | null> {
+    const response = await this.request(path, undefined, '*/*');
+    return response ? new Uint8Array(await response.arrayBuffer()) : null;
+  }
+
+  private async request(path: string, params?: Params, accept = 'application/json'): Promise<Response | null> {
     const url = new URL(path, BASE_URL);
     for (const [key, value] of Object.entries(params ?? {})) {
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
-    let response = await this.send(url, await this.bearer(false));
-    if (response.status === 401) response = await this.send(url, await this.bearer(true));
+    let response = await this.send(url, await this.bearer(false), accept);
+    if (response.status === 401) response = await this.send(url, await this.bearer(true), accept);
 
     if (response.status === 204 || response.status === 404) return null;
     if (response.status === 429) {
@@ -64,13 +82,7 @@ export class GarminClient {
     if (!response.ok) {
       throw new GarminError(`Garmin answered HTTP ${response.status}: ${await safeDetail(response)}`, response.status);
     }
-    const text = await response.text();
-    if (!text.trim()) return null;
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new GarminError('Garmin returned a response that is not JSON');
-    }
+    return response;
   }
 
   /** Fetch a long range in windows the endpoint accepts and concatenate the rows. */
@@ -89,10 +101,10 @@ export class GarminClient {
     return rows;
   }
 
-  private async send(url: URL, token: string): Promise<Response> {
+  private async send(url: URL, token: string, accept: string): Promise<Response> {
     try {
       return await fetch(url, {
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+        headers: { Accept: accept, Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (error) {

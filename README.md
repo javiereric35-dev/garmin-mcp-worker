@@ -41,6 +41,10 @@ A read-only remote [MCP](https://modelcontextprotocol.io) server that connects C
 | `garmin_get_heart_rate` · `garmin_get_stress` | Daily heart rate · daily stress |
 | `garmin_search_activities` | Compact activity rows: distance, pace/speed, HR, cadence, power, elevation, training effect, training load |
 | `garmin_get_activity` | One activity in full, with splits |
+| `garmin_get_laps` | Laps and structured intervals: time, pace, heart rate, zones, fade; strength sets |
+| `garmin_get_activity_series` | Heart rate, pace, power, cadence and elevation through an activity (no GPS) |
+| `garmin_get_vo2max` · `garmin_get_weight` · `garmin_get_steps` | History across a range |
+| `garmin_get_health_extras` | Fitness age, SpO2, hydration, food and wellness sessions for one day |
 | `garmin_get_profile` | Units, time zone and heart rate zones |
 | `garmin_api_get` | Read-only GET on any Personal API path (escape hatch) |
 
@@ -73,7 +77,7 @@ npx wrangler secret put LOGIN_PASSWORD
 npm run deploy            # the KV namespace is created automatically
 ```
 
-Set your time zone in `wrangler.jsonc` (`vars.TIMEZONE`) before deploying.
+Set your time zone (`vars.TIMEZONE`) and units (`vars.UNITS`: `imperial` or `metric`) in `wrangler.jsonc` before deploying.
 
 ---
 
@@ -91,7 +95,6 @@ Other MCP clients that support remote servers with OAuth work the same way.
 ## What the Personal API doesn't have
 
 - **Training Readiness, Training Status, race predictions** — not exposed. Use `garmin_get_recovery_trend` and let the model reason from HRV, sleep and resting HR instead.
-- **VO2max** — Garmin currently strips it from API data; read it from your watch.
 - **Writing anything** — the API is read-only, so no pushing workouts or courses to the watch.
 - **Push notifications** — data is pulled on request; new activities appear after your watch syncs.
 
